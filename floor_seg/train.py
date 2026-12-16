@@ -77,15 +77,40 @@ def seg_loss(logits, lab, w_under=1.0):
     return loss
 
 
+def augment_colour(img, rng):
+    """Colour, gamma, defocus, motion blur and sensor noise of a uint8 image (GPU version: gpu_aug.colour_aug)."""
+    img = img.astype(np.float32) / 255
+    # colour: per-channel gain (white balance), brightness, contrast, saturation, gamma
+    img = img * np.array([rng.uniform(0.85, 1.15) for _ in range(3)], np.float32)
+    img = (img - 0.5) * rng.uniform(0.7, 1.3) + 0.5 + rng.uniform(-0.15, 0.15)
+    gray = img.mean(axis=2, keepdims=True)
+    img = gray + (img - gray) * rng.uniform(0.6, 1.3)
+    img = np.clip(img, 0, 1) ** rng.uniform(0.7, 1.4)
+    if rng.random() < 0.3:  # defocus
+        img = cv2.GaussianBlur(img, (0, 0), rng.uniform(0.5, 1.5))
+    if rng.random() < 0.2:  # motion blur, random direction
+        k = rng.choice([5, 7, 9])
+        kern = np.zeros((k, k), np.float32)
+        kern[k // 2] = 1 / k
+        rot = cv2.getRotationMatrix2D((k / 2 - 0.5, k / 2 - 0.5), rng.uniform(0, 180), 1)
+        kern = cv2.warpAffine(kern, rot, (k, k))
+        img = cv2.filter2D(img, -1, kern / max(kern.sum(), 1e-6))
+    img = img + np.random.default_rng(rng.randint(0, 2**31)).normal(0, rng.uniform(0, 0.03), img.shape)
+    return (np.clip(img, 0, 1) * 255).astype(np.uint8)
+
+
 class Renders(Dataset):
-    def __init__(self, root, names, train, poses=None, ftex=None, under=False, saug=None, doorways=None):
+    def __init__(self, root, names, train, poses=None, ftex=None, under=False, saug=None, doorways=None,
+                 colour=augment_colour):
         """poses: name -> (pitch deg, roll deg, camera height m); ftex: FloorTex for floor retexturing (train only,
         needs poses); under: also read <name>_under.png (labels: encode_labels); saug: StructAug (train only,
         needs poses), None = off; doorways: name -> the view's stats.jsonl 'doorways' (None when the render set
-        does not list them). With saug, a <name>_plinth.png (thor_render --plinths) is recoloured by it."""
+        does not list them). With saug, a <name>_plinth.png (thor_render --plinths) is recoloured by it.
+        colour: augment_colour, or its GPU version."""
         self.root, self.names, self.train = root, names, train
         self.poses, self.ftex, self.under, self.saug = poses, ftex, under, saug
         self.doorways = doorways or {}
+        self.colour = colour
 
     def __len__(self):
         return len(self.names)
@@ -106,24 +131,7 @@ class Renders(Dataset):
                                  borderMode=cv2.BORDER_REFLECT_101)
             mask = cv2.warpAffine(np.ascontiguousarray(mask), rot, (w, h), flags=cv2.INTER_NEAREST,
                                   borderMode=cv2.BORDER_CONSTANT, borderValue=IGNORE)  # exposed corners: no label
-        img = img.astype(np.float32) / 255
-        # colour: per-channel gain (white balance), brightness, contrast, saturation, gamma
-        img = img * np.array([rng.uniform(0.85, 1.15) for _ in range(3)], np.float32)
-        img = (img - 0.5) * rng.uniform(0.7, 1.3) + 0.5 + rng.uniform(-0.15, 0.15)
-        gray = img.mean(axis=2, keepdims=True)
-        img = gray + (img - gray) * rng.uniform(0.6, 1.3)
-        img = np.clip(img, 0, 1) ** rng.uniform(0.7, 1.4)
-        if rng.random() < 0.3:  # defocus
-            img = cv2.GaussianBlur(img, (0, 0), rng.uniform(0.5, 1.5))
-        if rng.random() < 0.2:  # motion blur, random direction
-            k = rng.choice([5, 7, 9])
-            kern = np.zeros((k, k), np.float32)
-            kern[k // 2] = 1 / k
-            rot = cv2.getRotationMatrix2D((k / 2 - 0.5, k / 2 - 0.5), rng.uniform(0, 180), 1)
-            kern = cv2.warpAffine(kern, rot, (k, k))
-            img = cv2.filter2D(img, -1, kern / max(kern.sum(), 1e-6))
-        img = img + np.random.default_rng(rng.randint(0, 2**31)).normal(0, rng.uniform(0, 0.03), img.shape)
-        img = (np.clip(img, 0, 1) * 255).astype(np.uint8)
+        img = self.colour(img, rng)
         if rng.random() < 0.5:  # JPEG artefacts
             ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, rng.randint(40, 95)])
             img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
@@ -157,7 +165,7 @@ class Renders(Dataset):
         return torch.from_numpy(x.copy()), torch.from_numpy(mask.astype(np.int64))
 
 
-def datasets(roots, under=False, kinds=None, ftex=None, saug=None, repeat=None):
+def datasets(roots, under=False, kinds=None, ftex=None, saug=None, repeat=None, colour=augment_colour):
     """Train and val datasets over one or several render folders (e.g. thor_v1 + thor_v3), each split by house
     (house % 10 == 0 -> val). One Renders per folder: view names repeat across folders (same house, same index),
     so names and poses stay per folder. kinds: keep only these view kinds (thor_v1 has none: all floor views).
@@ -171,7 +179,7 @@ def datasets(roots, under=False, kinds=None, ftex=None, saug=None, repeat=None):
         poses = {s["name"]: (s["pitch"], s["roll"], s["h"]) for s in stats}
         doorways = {s["name"]: s.get("doorways") for s in stats}   # None: the set does not list them (thor_v1 / v3)
         tr += [Renders(root, [s["name"] for s in stats if s["house"] % 10 != 0], True, poses, ftex, under=under,
-                       saug=saug, doorways=doorways)] * (repeat[k] if repeat else 1)
+                       saug=saug, doorways=doorways, colour=colour)] * (repeat[k] if repeat else 1)
         va.append(Renders(root, [s["name"] for s in stats if s["house"] % 10 == 0], False, under=under))
     return ConcatDataset(tr), ConcatDataset(va)
 
@@ -211,6 +219,9 @@ def struct_aug(args):
                        p_sun=args.aug_p_sun, p_specular=args.aug_p_specular, p_wall_tiles=args.aug_p_wall_tiles,
                        p_plinth_render=args.aug_p_plinth_render, p_door_threshold=args.aug_p_door_threshold,
                        p_bright_step=args.aug_p_bright_step)
+    if args.gpu_aug:
+        from floor_seg.gpu_aug import StructAugGpu
+        return StructAugGpu(cfg, args.calib)
     return StructAug(cfg, args.calib)
 
 
@@ -246,6 +257,8 @@ def build_parser():
     ap.add_argument("--aug-p-specular", type=float, default=d.p_specular, help="with --aug-structures")
     ap.add_argument("--aug-p-bright-step", type=float, default=d.p_bright_step,
                     help="with --aug-structures: everything beyond a line on the floor brighter (a daylit next room)")
+    ap.add_argument("--gpu-aug", action="store_true",
+                    help="retexturing, structures, colour and noise on the GPU, in the workers (floor_seg/gpu_aug.py)")
     return ap
 
 
@@ -257,11 +270,16 @@ def main():
 
     if args.repeat and len(args.repeat) != len(args.data):
         raise SystemExit(f"--repeat needs one count per --data folder ({len(args.data)})")
-    ftex = FloorTex(args.tex, args.calib) if args.tex else None
-    train_ds, val_ds = datasets(args.data, args.under, args.kinds, ftex, struct_aug(args), args.repeat)
+    Tex, colour = FloorTex, augment_colour
+    if args.gpu_aug:
+        from floor_seg.gpu_aug import FloorTexGpu as Tex, colour_aug as colour
+    ftex = Tex(args.tex, args.calib) if args.tex else None
+    train_ds, val_ds = datasets(args.data, args.under, args.kinds, ftex, struct_aug(args), args.repeat,
+                                colour)
     print(f"train {len(train_ds)} views, val {len(val_ds)} views (by house)", flush=True)
     tl = DataLoader(train_ds, batch_size=args.batch,
-                    shuffle=True, num_workers=args.workers, drop_last=True, persistent_workers=True)
+                    shuffle=True, num_workers=args.workers, drop_last=True, persistent_workers=True,
+                    multiprocessing_context="spawn" if args.gpu_aug else None)   # CUDA does not survive a fork
     vl = DataLoader(val_ds, batch_size=args.batch, num_workers=args.workers)
 
     dev = "cuda"
