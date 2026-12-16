@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Which change after v10a makes v10c lose the floor on a robot with a wider lens (MicroDuck)? Five short trainings,
+# Which change after v10a makes v10c lose the floor on a robot with a wider lens (MicroDuck)? Eight short trainings,
 # one after the other. Only what differs from v10a / v10c is varied:
 #
 #   run                data added      augmentations added            whole-image gate
@@ -8,6 +8,12 @@
 #   C_data             infinigen 2, 3  -                              yes
 #   D_aug              -               level, threshold, bright step  yes
 #   E_v10c_nogate      infinigen 2, 3  level, threshold, bright step  no
+#
+# Result: B, D, E lose the floor, A and C keep it, so the augmentations do it. Then C plus one of them at a time:
+#
+#   F_level            infinigen 2, 3  level                          yes
+#   G_threshold        infinigen 2, 3  threshold                      yes
+#   H_bright           infinigen 2, 3  bright step                    yes
 #
 # The comparison means something only if A and B differ. Runs already finished (floor.onnx exists) are skipped, so the
 # script can be stopped and started again. Needs a CUDA GPU (--gpu-aug).
@@ -45,6 +51,9 @@ run B_v10c        $V10C_DATA $V10C_AUG
 run C_data        $V10C_DATA $V10A_AUG
 run D_aug         $V10A_DATA $V10C_AUG
 run E_v10c_nogate $V10C_DATA $V10C_AUG --no-gate
+run F_level       $V10C_DATA --aug-p-threshold 0
+run G_threshold   $V10C_DATA --aug-p-level 0
+run H_bright      $V10C_DATA $V10A_AUG $V10C_AUG
 
 tar czf "$OUT.tgz" "$OUT"/*/floor.onnx "$OUT"/*/metrics.jsonl "$OUT"/*/train.log
 echo "all done: $OUT.tgz"
