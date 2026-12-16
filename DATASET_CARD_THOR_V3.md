@@ -15,7 +15,7 @@ tags:
 # Reachy Mini synthetic floor segmentation: thor_v3 (internal, private)
 
 > This card describes a private dataset that is not downloadable yet: it documents how the development models
-> were trained. A public synthetic dataset is planned (`DATASET_CARD.md`) once the licence check is done; the
+> were trained. The public synthetic sets are in `pollen-robotics/floor-synth` (`DATASET_CARD.md`); these
 > renders can be reproduced with `floor_seg/thor_render.py`.
 
 Internal training set for the Reachy Mini floor segmentation model. Synthetic views of furnished, cluttered
@@ -23,9 +23,8 @@ ProcTHOR houses seen from the Reachy Mini head camera close to the floor, with t
 **floor** and **under** (floor the robot cannot drive to because something lower than 0.45 m is above it).
 All images are rendered: no photos of real homes or people.
 
-Private, not for redistribution: the AI2-THOR / ProcTHOR redistribution check for a public release is still
-open. The planned public dataset is `pollen-robotics/reachy-mini-floor-synth` (see `DATASET_CARD.md` in the
-floor_seg repo).
+Private; superseded by `thor_v4` (same houses and cameras, with skirting boards) in the public dataset
+`pollen-robotics/floor-synth` (see `DATASET_CARD.md` in the floor_seg repo).
 
 ## Content
 

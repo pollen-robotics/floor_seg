@@ -6,8 +6,8 @@ robot's CM4 at ~9 Hz in fp32 with ONNX Runtime.
 
 - Model: [pollen-robotics/floor_seg](https://huggingface.co/pollen-robotics/floor_seg) on the Hugging Face
   Hub (release: `v10c_crossdoor`) — card: [MODEL_CARD.md](MODEL_CARD.md)
-- Dataset: `pollen-robotics/reachy-mini-floor-synth` on the Hugging Face Hub (planned, not published yet: the
-  AI2-THOR / ProcTHOR redistribution check is open) — card: [DATASET_CARD.md](DATASET_CARD.md)
+- Dataset: [pollen-robotics/floor-synth](https://huggingface.co/datasets/pollen-robotics/floor-synth) on the Hugging
+  Face Hub, all the synthetic sets — card: [DATASET_CARD.md](DATASET_CARD.md)
 - Development models (working versions, floor + "under" output; versions, data and scores):
   [DEV_MODELS.md](DEV_MODELS.md)
 
@@ -149,7 +149,7 @@ from an earlier apply without `--reviewed-only`.
 ```bash
 python scripts/build_hf_model.py --ckpt models/floor_v2/best.pt --onnx models/floor_v2/floor.onnx \
     --metrics models/floor_v2/metrics.jsonl --out hf/model          # safetensors + config + onnx + card, self-checked
-python scripts/build_hf_dataset.py data/synth/thor_v1 --out hf/dataset --textures data/textures/ambientcg
+python scripts/pack_synth.py pack data/synth/thor_v1 data/synth/infinigen_v1 --out hf/floor-synth   # one folder per set
 ```
 
 Neither script uploads anything.
