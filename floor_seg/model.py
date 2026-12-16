@@ -34,6 +34,13 @@ def lraspp(pretrained_backbone=True, num_classes=2, backbone="small"):
     return LRASPP(backbone, low_ch, high_ch, num_classes)
 
 
+class NoGate(torch.nn.Module):
+    """In place of LR-ASPP's whole-image gate (average of the image -> one gain per feature): every gain is 1."""
+
+    def forward(self, x):
+        return 1.0
+
+
 class FloorNet(torch.nn.Module, PyTorchModelHubMixin, library_name="floor_seg", license="apache-2.0",
                pipeline_tag="image-segmentation", repo_url="https://huggingface.co/pollen-robotics/floor_seg"):
     """Returns the logits tensor only (torchvision returns a dict), for training and ONNX export.
@@ -44,11 +51,15 @@ class FloorNet(torch.nn.Module, PyTorchModelHubMixin, library_name="floor_seg", 
     the robot above it, e.g. under a bed; meaningful on floor pixels only). Channels 0-1 stay the floor logits,
     so code reading floor as softmax(z[:2])[1] or z[1] - z[0] works unchanged with either model.
     backbone: "small" (1.1 M parameters, the CM4 model) or "large" (MobileNetV3-Large, ~3.2 M, capacity test).
+    gate: False removes LR-ASPP's whole-image gate, which lets what surrounds the floor switch off its detection
+    everywhere (the backbone's own squeeze-excitation blocks stay).
     """
 
-    def __init__(self, pretrained_backbone=True, under=False, backbone="small"):
+    def __init__(self, pretrained_backbone=True, under=False, backbone="small", gate=True):
         super().__init__()
         self.m = lraspp(pretrained_backbone, num_classes=3 if under else 2, backbone=backbone)
+        if not gate:
+            self.m.classifier.scale = NoGate()
 
     def forward(self, x):
         return self.m(x)["out"]
@@ -58,9 +69,11 @@ def load_torch(path):
     """FloorNet in eval mode from a .pt state dict, a local save_pretrained folder or a Hub repo id."""
     if path.endswith(".pt"):
         sd = torch.load(path, map_location="cpu")
-        # a .pt has no config: read the head size (2 or 3 outputs) and its low-level input width (small 16, large 40)
+        # a .pt has no config: read the head size (2 or 3 outputs), its low-level input width (small 16, large 40) and
+        # whether it has the gate
         w = sd["m.classifier.low_classifier.weight"]
-        model = FloorNet(pretrained_backbone=False, under=w.shape[0] == 3, backbone="large" if w.shape[1] == 40 else "small")
+        model = FloorNet(pretrained_backbone=False, under=w.shape[0] == 3, backbone="large" if w.shape[1] == 40 else "small",
+                         gate=any(k.startswith("m.classifier.scale.") for k in sd))
         model.load_state_dict(sd)
     else:  # pretrained_backbone=False overrides config.json: no ImageNet download, all weights come from the file
         model = FloorNet.from_pretrained(path, pretrained_backbone=False, strict=True)

@@ -241,6 +241,7 @@ def build_parser():
     ap.add_argument("--under", action="store_true", help="3-channel model with the 'under' output (needs _under.png)")
     ap.add_argument("--w-under", type=float, default=1.0, help="weight of the under loss (with --under)")
     ap.add_argument("--backbone", choices=["small", "large"], default="small", help="MobileNetV3 size (model.FloorNet)")
+    ap.add_argument("--no-gate", action="store_true", help="model without LR-ASPP's whole-image gate (model.FloorNet)")
     d = StructAugCfg()
     ap.add_argument("--aug-structures", action="store_true",
                     help="plinths / wall tiles, threshold strips, level changes (sun streaks and highlights: off "
@@ -283,7 +284,7 @@ def main():
     vl = DataLoader(val_ds, batch_size=args.batch, num_workers=args.workers)
 
     dev = "cuda"
-    model = FloorNet(under=args.under, backbone=args.backbone).to(dev)
+    model = FloorNet(under=args.under, backbone=args.backbone, gate=not args.no_gate).to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=args.epochs * len(tl), pct_start=0.1)
     scaler = torch.amp.GradScaler()

@@ -37,7 +37,7 @@ def test_hub_round_trip(tmp_path):
     model = small_model()
     model.save_pretrained(tmp_path)
     assert json.load(open(tmp_path / "config.json")) == {"pretrained_backbone": False, "under": False,
-                                                          "backbone": "small"}
+                                                          "backbone": "small", "gate": True}
     assert (tmp_path / "model.safetensors").exists()
     back = load_torch(str(tmp_path))
     x = torch.randn(1, 3, IN_H, IN_W)
@@ -96,6 +96,28 @@ def test_large_backbone_round_trip(tmp_path):
         x = torch.randn(1, 3, IN_H, IN_W)
         with torch.no_grad():
             assert torch.equal(model(x), back(x))
+
+
+def test_model_without_the_gate(tmp_path):
+    # every backbone weight and head layer but the gate; read back from a .pt, a saved folder and ONNX
+    torch.manual_seed(0)
+    model = FloorNet(pretrained_backbone=False, under=True, gate=False).eval()
+    full = FloorNet(pretrained_backbone=False, under=True).state_dict()
+    assert {k for k in full if k not in model.state_dict()} == {"m.classifier.scale.1.weight"}
+    torch.save(model.state_dict(), tmp_path / "best.pt")
+    model.save_pretrained(tmp_path / "hub")
+    x = torch.randn(1, 3, IN_H, IN_W)
+    with torch.no_grad():
+        for back in (load_torch(str(tmp_path / "best.pt")), load_torch(str(tmp_path / "hub"))):
+            assert torch.equal(model(x), back(x))
+        # same as the full model with its gate held at 1
+        ref = FloorNet(pretrained_backbone=False, under=True).eval()
+        ref.load_state_dict(model.state_dict(), strict=False)
+        ref.m.classifier.scale.register_forward_hook(lambda m, i, o: torch.ones_like(o))
+        assert torch.allclose(model(x), ref(x))
+    export(model, str(tmp_path / "floor.onnx"))
+    bgr = np.random.default_rng(0).integers(0, 256, (360, 640, 3), np.uint8)
+    np.testing.assert_allclose(floor_prob(OnnxModel(str(tmp_path / "floor.onnx")), bgr), floor_prob(model, bgr), atol=1e-4)
 
 
 def test_logit_threshold_equals_softmax_threshold():
