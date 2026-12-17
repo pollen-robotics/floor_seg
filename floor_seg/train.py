@@ -55,6 +55,7 @@ ROT_P, ROT_DEG = 0.7, 15.0
 # One label image carries both masks, so every geometric augmentation transforms them together:
 NOT_FLOOR, FLOOR, UNDER, FLOOR_NA = 0, 1, 2, 3  # UNDER = floor with something low above it; FLOOR_NA = floor,
 IGNORE = 255                                     # 'under' unknown (no _under.png, e.g. thor_v1); IGNORE: no label
+BASE_BAND = (2, 11)  # rows (of 192) above the floor edge: gap left out, height. eval_real's base band (3, 20 of 360)
 
 
 def encode_labels(floor, under=None):
@@ -64,11 +65,28 @@ def encode_labels(floor, under=None):
     return (floor * np.where(under > 0, UNDER, FLOOR)).astype(np.uint8)
 
 
-def seg_loss(logits, lab, w_under=1.0):
-    """Floor: cross-entropy on channels 0-1 (target: any floor label). Under (3-channel model): binary
-    cross-entropy on channel 2, on pixels labelled FLOOR or UNDER only (not on obstacles, unknown or ignored)."""
+def base_band(lab):
+    """N x H x W labels -> mask of the obstacle pixels just above the floor: those with floor at most BASE_BAND[1] rows
+    below in the same column, but none within BASE_BAND[0] rows (there the error is edge blur, not the object).
+    Same definition as eval_real.base_band, at the network's resolution."""
+    floor = ((lab != NOT_FLOOR) & (lab != IGNORE)).float()[:, None]
+
+    def below(k):   # floor somewhere in rows r + 1 .. r + k
+        return torch.nn.functional.max_pool2d(torch.nn.functional.pad(floor, (0, 0, 0, k))[:, :, 1:], (k, 1), 1)[:, 0] > 0
+    return below(BASE_BAND[1]) & ~below(BASE_BAND[0]) & (lab == NOT_FLOOR)
+
+
+def seg_loss(logits, lab, w_under=1.0, w_base=1.0):
+    """Floor: cross-entropy on channels 0-1 (target: any floor label), the pixels of base_band counting w_base times.
+    Under (3-channel model): binary cross-entropy on channel 2, on pixels labelled FLOOR or UNDER only (not on
+    obstacles, unknown or ignored)."""
     floor_t = torch.where(lab == IGNORE, lab, (lab != NOT_FLOOR).long())
-    loss = torch.nn.functional.cross_entropy(logits[:, :2], floor_t, ignore_index=IGNORE)
+    if w_base == 1:
+        loss = torch.nn.functional.cross_entropy(logits[:, :2], floor_t, ignore_index=IGNORE)
+    else:
+        w = (lab != IGNORE).float() + (w_base - 1) * base_band(lab)
+        ce = torch.nn.functional.cross_entropy(logits[:, :2].float(), floor_t, ignore_index=IGNORE, reduction="none")
+        loss = (ce * w).sum() / w.sum().clamp(min=1)
     if logits.shape[1] > 2:
         m = (lab == FLOOR) | (lab == UNDER)
         if m.any():
@@ -240,6 +258,12 @@ def build_parser():
     ap.add_argument("--kinds", nargs="+", help="keep only these view kinds of stats.jsonl (thor_v2: floor, table)")
     ap.add_argument("--under", action="store_true", help="3-channel model with the 'under' output (needs _under.png)")
     ap.add_argument("--w-under", type=float, default=1.0, help="weight of the under loss (with --under)")
+    ap.add_argument("--w-base", type=float, default=1.0,
+                    help="weight of the obstacle pixels just above the floor (plinths, feet, door bottoms: base_band)")
+    ap.add_argument("--ema", type=float, default=0.0, metavar="DECAY",
+                    help="also keep a running average of the weights (e.g. 0.999: about the last 1000 steps) and save "
+                         "its last state as ema.pt and floor_ema.onnx; best.pt and floor.onnx are unchanged")
+    ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--backbone", choices=["small", "large"], default="small", help="MobileNetV3 size (model.FloorNet)")
     ap.add_argument("--no-gate", action="store_true", help="model without LR-ASPP's whole-image gate (model.FloorNet)")
     d = StructAugCfg()
@@ -266,8 +290,8 @@ def build_parser():
 def main():
     args = build_parser().parse_args()
     os.makedirs(args.out, exist_ok=True)
-    random.seed(0)
-    torch.manual_seed(0)
+    random.seed(args.seed)
+    torch.manual_seed(args.seed)
 
     if args.repeat and len(args.repeat) != len(args.data):
         raise SystemExit(f"--repeat needs one count per --data folder ({len(args.data)})")
@@ -288,6 +312,10 @@ def main():
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=args.epochs * len(tl), pct_start=0.1)
     scaler = torch.amp.GradScaler()
+    ema = None
+    if args.ema:
+        from torch.optim.swa_utils import AveragedModel, get_ema_multi_avg_fn
+        ema = AveragedModel(model, multi_avg_fn=get_ema_multi_avg_fn(args.ema), use_buffers=True)  # batch norm too
     best = -1.0
     log = open(os.path.join(args.out, "metrics.jsonl"), "w")
     for ep in range(args.epochs):
@@ -296,12 +324,14 @@ def main():
         for x, y in tl:
             x, y = x.to(dev, non_blocking=True), y.to(dev, non_blocking=True)
             with torch.autocast("cuda", dtype=torch.float16):
-                loss = seg_loss(model(x), y, args.w_under)
+                loss = seg_loss(model(x), y, args.w_under, args.w_base)
             opt.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.step(opt)
             scaler.update()
             sched.step()
+            if ema is not None:
+                ema.update_parameters(model)
             tot += loss.item()
         m = evaluate(model, vl, dev)
         m.update(epoch=ep, loss=tot / len(tl), s=round(time.time() - t0, 1))
@@ -319,6 +349,12 @@ def main():
     model.load_state_dict(torch.load(os.path.join(args.out, "best.pt")))
     export(model, os.path.join(args.out, "floor.onnx"))
     print(f"best val floor IoU {best:.4f}; exported floor.onnx", flush=True)
+    if ema is not None:
+        m = evaluate(ema.module, vl, dev)
+        torch.save(ema.module.state_dict(), os.path.join(args.out, "ema.pt"))
+        export(ema.module, os.path.join(args.out, "floor_ema.onnx"))
+        print(f"averaged weights: val floor IoU {m['floor_iou']:.4f} false-floor {m['false_floor_rate']:.4f} missed-floor "
+              f"{m['missed_floor_rate']:.4f}; exported floor_ema.onnx", flush=True)
 
 
 if __name__ == "__main__":

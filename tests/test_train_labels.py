@@ -2,7 +2,8 @@
 import numpy as np
 import torch
 
-from floor_seg.train import FLOOR, FLOOR_NA, IGNORE, NOT_FLOOR, UNDER, encode_labels, seg_loss
+from floor_seg.train import (BASE_BAND, FLOOR, FLOOR_NA, IGNORE, NOT_FLOOR, UNDER, base_band, encode_labels,
+                             seg_loss)
 
 
 def test_encode_labels():
@@ -55,3 +56,35 @@ def test_two_channel_loss_unchanged():
     z = torch.randn(1, 2, 1, 4)
     ref = torch.nn.functional.cross_entropy(z, lab, ignore_index=IGNORE)
     assert torch.allclose(seg_loss(z, lab), ref)
+
+
+def test_base_band_is_the_evaluation_one():
+    # same pixels as eval_real's band, on random blobs with every label value
+    from floor_seg import eval_real
+    rng = np.random.default_rng(0)
+    coarse = rng.choice([NOT_FLOOR, NOT_FLOOR, FLOOR, UNDER, FLOOR_NA, IGNORE], (4, 12, 10))
+    lab = np.kron(coarse, np.ones((1, 8, 4), int))
+    got = base_band(torch.from_numpy(lab)).numpy()
+    for k in range(4):
+        y = np.where(lab[k] == IGNORE, IGNORE, (lab[k] != NOT_FLOOR).astype(int))
+        assert np.array_equal(got[k], eval_real.base_band(y, BASE_BAND[1], BASE_BAND[0]))
+    assert got.any() and not got[lab != NOT_FLOOR].any()
+
+
+def test_base_weight_scales_only_the_band():
+    lab = torch.full((1, 30, 2), NOT_FLOOR)
+    lab[:, 20:] = FLOOR
+    lab[:, 0] = IGNORE
+    band = base_band(lab)
+    assert band[0, :, 0].nonzero().flatten().tolist() == list(range(20 - BASE_BAND[1], 20 - BASE_BAND[0]))
+    z = torch.randn(1, 2, 30, 2)
+    g = []
+    for w in (1.0, 3.0):
+        q = z.clone().requires_grad_()
+        seg_loss(q, lab, w_base=w).backward()
+        g.append(q.grad[0, 0])
+    r = g[1] / g[0]                                     # gradient per pixel: 3 times more in the band than elsewhere
+    assert torch.allclose(r[band[0]], 3 * r[25, 0], rtol=1e-4) and torch.allclose(r[20:], r[25, 0], rtol=1e-4)
+    assert g[1][0].abs().sum() == 0                     # ignored pixels stay ignored
+    # weight 1 through the weighted formula is the plain loss
+    assert torch.allclose(seg_loss(z, lab, w_base=1.0), seg_loss(z, lab, w_base=1.0 + 1e-7), rtol=1e-5)
