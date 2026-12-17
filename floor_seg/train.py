@@ -168,14 +168,15 @@ class Renders(Dataset):
             if self.ftex is not None or self.saug is not None:  # first, while pixels match the stored depth / pose
                 depth = cv2.imread(base + "_depth.png", cv2.IMREAD_UNCHANGED)
                 pitch, roll, h = self.poses[self.names[i]]
-            plinth, src = None, None
+            plinth, src, rug = None, None, None
             if self.saug is not None and os.path.exists(base + "_plinth.png"):   # rendered plinths (thor_v4)
                 plinth, src = cv2.imread(base + "_plinth.png", 0), img.copy()   # the board's light, before retexturing
+                rug = np.zeros(floor.shape, bool)
             if self.ftex is not None:
-                img = self.ftex.apply(img, floor, depth, pitch, roll, rng, cam_h=h)
+                img = self.ftex.apply(img, floor, depth, pitch, roll, rng, cam_h=h, rug=rug)
             if self.saug is not None:  # after the retexturing: plinths copy the (new) floor texture
                 img, mask, _ = self.saug.apply(img, mask, depth, pitch, roll, h, rng, plinth=plinth, plinth_src=src,
-                                               doorways=self.doorways.get(self.names[i]))
+                                               doorways=self.doorways.get(self.names[i]), rug=rug)
             img, mask = self.augment(img, mask, rng)
         img = cv2.resize(img, (IN_W, IN_H), interpolation=cv2.INTER_AREA)[:, :, ::-1].astype(np.float32) / 255
         mask = cv2.resize(mask, (IN_W, IN_H), interpolation=cv2.INTER_NEAREST)
@@ -183,12 +184,15 @@ class Renders(Dataset):
         return torch.from_numpy(x.copy()), torch.from_numpy(mask.astype(np.int64))
 
 
-def datasets(roots, under=False, kinds=None, ftex=None, saug=None, repeat=None, colour=augment_colour):
+def datasets(roots, under=False, kinds=None, ftex=None, saug=None, repeat=None, colour=augment_colour, exclude=()):
     """Train and val datasets over one or several render folders (e.g. thor_v1 + thor_v3), each split by house
     (house % 10 == 0 -> val). One Renders per folder: view names repeat across folders (same house, same index),
     so names and poses stay per folder. kinds: keep only these view kinds (thor_v1 has none: all floor views).
     ftex, saug: training augmentations (validation is never augmented). repeat: per folder, how many times its
-    training views come in an epoch (a small set mixed with a big one, e.g. infinigen_v1 with thor_v4); default 1."""
+    training views come in an epoch (a small set mixed with a big one, e.g. infinigen_v1 with thor_v4); default 1.
+    exclude: '<folder name>/<view>' of training views left out (validation keeps all its views: its scores stay
+    comparable between runs)."""
+    exclude = set(exclude)
     tr, va = [], []
     for k, root in enumerate(roots):
         stats = [json.loads(line) for line in open(os.path.join(root, "stats.jsonl"))]
@@ -196,7 +200,8 @@ def datasets(roots, under=False, kinds=None, ftex=None, saug=None, repeat=None, 
             stats = [s for s in stats if s.get("kind", "floor") in kinds]
         poses = {s["name"]: (s["pitch"], s["roll"], s["h"]) for s in stats}
         doorways = {s["name"]: s.get("doorways") for s in stats}   # None: the set does not list them (thor_v1 / v3)
-        tr += [Renders(root, [s["name"] for s in stats if s["house"] % 10 != 0], True, poses, ftex, under=under,
+        tr += [Renders(root, [s["name"] for s in stats if s["house"] % 10 != 0
+                              and f"{os.path.basename(os.path.normpath(root))}/{s['name']}" not in exclude], True, poses, ftex, under=under,
                        saug=saug, doorways=doorways, colour=colour)] * (repeat[k] if repeat else 1)
         va.append(Renders(root, [s["name"] for s in stats if s["house"] % 10 == 0], False, under=under))
     return ConcatDataset(tr), ConcatDataset(va)
@@ -237,6 +242,11 @@ def struct_aug(args):
                        p_sun=args.aug_p_sun, p_specular=args.aug_p_specular, p_wall_tiles=args.aug_p_wall_tiles,
                        p_plinth_render=args.aug_p_plinth_render, p_door_threshold=args.aug_p_door_threshold,
                        p_bright_step=args.aug_p_bright_step)
+    if args.aug_plinth_tiles is not None:   # the other styles share the rest, in their default proportions
+        k = StructAug.PLINTH_STYLES.index("tiles")
+        rest = sum(cfg.plinth_style) - cfg.plinth_style[k]
+        cfg.plinth_style = tuple(args.aug_plinth_tiles if i == k else w * (1 - args.aug_plinth_tiles) / rest
+                                 for i, w in enumerate(cfg.plinth_style))
     if args.gpu_aug:
         from floor_seg.gpu_aug import StructAugGpu
         return StructAugGpu(cfg, args.calib)
@@ -248,6 +258,8 @@ def build_parser():
     ap.add_argument("--data", required=True, nargs="+", help="one or several render folders (mixed, each split by house)")
     ap.add_argument("--repeat", type=int, nargs="+", help="per --data folder: times its training views come per epoch "
                                                          "(oversample a small set; default 1 each)")
+    ap.add_argument("--exclude", metavar="FILE", help="training views to leave out, one <folder name>/<view> per line "
+                                                     "(scripts/floating_plinths.py)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--epochs", type=int, default=30)
     ap.add_argument("--batch", type=int, default=32)
@@ -274,6 +286,8 @@ def build_parser():
     ap.add_argument("--aug-p-wall-tiles", type=float, default=d.p_wall_tiles, help="tiled wall base, instead of a plinth")
     ap.add_argument("--aug-p-plinth-render", type=float, default=d.p_plinth_render,
                     help="recolour the rendered plinths (thor_render --plinths sets: _plinth.png)")
+    ap.add_argument("--aug-plinth-tiles", type=float, metavar="SHARE",
+                    help="share (0-1) of the recoloured plinths made of the floor's own tiles (default: 0.1)")
     ap.add_argument("--aug-p-threshold", type=float, default=d.p_threshold, help="with --aug-structures")
     ap.add_argument("--aug-p-door-threshold", type=float, default=d.p_door_threshold,
                     help="threshold strip in a real doorway (sets that list doorways), instead of --aug-p-threshold")
@@ -300,7 +314,7 @@ def main():
         from floor_seg.gpu_aug import FloorTexGpu as Tex, colour_aug as colour
     ftex = Tex(args.tex, args.calib) if args.tex else None
     train_ds, val_ds = datasets(args.data, args.under, args.kinds, ftex, struct_aug(args), args.repeat,
-                                colour)
+                                colour, open(args.exclude).read().split() if args.exclude else ())
     print(f"train {len(train_ds)} views, val {len(val_ds)} views (by house)", flush=True)
     tl = DataLoader(train_ds, batch_size=args.batch,
                     shuffle=True, num_workers=args.workers, drop_last=True, persistent_workers=True,

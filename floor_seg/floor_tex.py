@@ -135,8 +135,9 @@ class FloorTex:
                 "concrete": (1.0, 3.0), "wood": (1.0, 3.0), "rug": (0.3, 1.2)}[group]
         return tex, rng.uniform(*size)
 
-    def apply(self, bgr, floor, depth_mm, pitch, roll, rng, cam_h=None):
-        """cam_h (m, camera height above the floor) enables the texture-swap negatives."""
+    def apply(self, bgr, floor, depth_mm, pitch, roll, rng, cam_h=None, rug=None):
+        """cam_h (m, camera height above the floor) enables the texture-swap negatives. rug: an H x W bool array, set
+        to True where a rug is laid (StructAug then does not take the rug for the floor's own tiles)."""
         m = (floor > 0) & (depth_mm > 0)
         if m.mean() < 0.05:
             return bgr
@@ -202,6 +203,8 @@ class FloorTex:
                 border = inside & ((hw - np.abs(u) < 0.04) | (hl - np.abs(v) < 0.04))
                 col[border] *= rng.uniform(0.5, 1.3)          # hem / fringe colour
                 out[inside] = (col * shade)[inside]
+                if rug is not None:
+                    rug |= inside
         if rng.random() < P_SUN:  # window light: sharp-edged parallelogram on the floor, warm, overexposed
             ys, xs = np.nonzero(m)
             i = rng.randrange(len(ys))

@@ -75,6 +75,7 @@ DOOR = [[0.6, 1.4, -0.6, 1.4]]
     ("level", dict(p_level=1.0, p_level_flat=0.0), None),
     ("level", dict(p_level=1.0, p_level_flat=1.0), None),
     ("plinth", dict(p_plinth_render=1.0), None),
+    ("plinth", dict(p_plinth_render=1.0, plinth_style=(0, 0, 0, 1, 0)), None),
     ("bright_step", dict(p_bright_step=1.0), None),
     ("bright_step", dict(p_bright_step=1.0), DOOR)])
 def test_structures(scene, effect, p, doors):

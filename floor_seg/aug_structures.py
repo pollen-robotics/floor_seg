@@ -197,9 +197,10 @@ def _slab(d, lo, hi):
 
 
 def _mirror(t, n):
-    """Texture coordinate t (px) mirrored into 0 .. n-1: tiles a patch without seams."""
+    """Texture coordinate t (px) mirrored into 0 .. n-1: tiles a patch without seams (clipped: within half a pixel of
+    a border the lookup would mix in the black outside, a dark line at every seam)."""
     t = np.mod(t, 2 * n)
-    return np.where(t >= n, 2 * n - 1 - t, t).astype(np.float32)
+    return np.clip(np.where(t >= n, 2 * n - 1 - t, t), 0, n - 1).astype(np.float32)
 
 
 def floor_shade(img, free):
@@ -249,12 +250,13 @@ class StructAug:
         uv[z <= 0.05] = np.nan
         return uv[..., 0], uv[..., 1]
 
-    def apply(self, bgr, label, depth_mm, pitch, roll, cam_h, rng, plinth=None, plinth_src=None, doorways=None):
+    def apply(self, bgr, label, depth_mm, pitch, roll, cam_h, rng, plinth=None, plinth_src=None, doorways=None,
+              rug=None):
         """bgr: H x W x 3 uint8 render (after floor_tex if used); label: H x W uint8, 0 = obstacle, any other
         value floor (train.encode_labels, or 0/1). Renders made with thor_render --plinths also give plinth (their
         _plinth.png, non-zero = rendered board), plinth_src (the render before floor retexturing, which may paint
         over the board: its shading is read there; None = bgr) and doorways (stats.jsonl 'doorways'; None = not
-        known, [] = none in view). Returns (bgr, label, info): new arrays only when something was painted; info
+        known, [] = none in view). rug: pixels where floor_tex laid a rug (not copied on tiled plinths). Returns (bgr, label, info): new arrays only when something was painted; info
         lists what was painted (preview, tests)."""
         c, info = self.cfg, {}
         geo = Geom(self.xn, self.yn, depth_mm, pitch, roll, cam_h)
@@ -270,7 +272,8 @@ class StructAug:
         if rendered:  # the render has its own plinths (walls only): recolour them; no painted plinth / wall tiles
             if rng.random() < c.p_plinth_render:
                 src = bgr if plinth_src is None else plinth_src
-                info["plinth"] = self.plinth_render(img, lab, geo, plinth > 0, src.astype(np.float32) / 255, rng)
+                info["plinth"] = self.plinth_render(img, lab, geo, plinth > 0, src.astype(np.float32) / 255, rng,
+                                                     rug)
         elif do[5]:   # a tiled wall base has no plinth on top of it
             info["wall_tiles"] = self.wall_tiles(img, lab, geo, rng)
         elif do[0]:
@@ -334,23 +337,24 @@ class StructAug:
         ys, xs = np.nonzero(cand)
         if len(ys) < 100:
             return None
-        n = int(size * ppm)
-        off = (np.arange(n, dtype=np.float32) + 0.5) / ppm - size / 2
-        for _ in range(6):
-            i = rng.randrange(len(ys))
-            px, pz = np.meshgrid(geo.gx[ys[i], xs[i]] + off, geo.gz[ys[i], xs[i]] - off)  # rows: far -> near
-            u, v = self.project(px, pz, np.zeros_like(px), geo)
-            ui, vi = np.nan_to_num(np.round(u), nan=-1).astype(int), np.nan_to_num(np.round(v), nan=-1).astype(int)
-            ok = (ui >= 0) & (ui < W) & (vi >= 0) & (vi < H)
-            ok[ok] = free[vi[ok], ui[ok]]
-            if ok.mean() < 0.95:
-                continue
-            patch = cv2.remap(img, np.nan_to_num(u, nan=-1).astype(np.float32),
-                              np.nan_to_num(v, nan=-1).astype(np.float32), cv2.INTER_LINEAR)
-            patch[~ok] = np.median(patch[ok], axis=0)
-            lum = patch.mean(axis=2)
-            flat = cv2.GaussianBlur(lum, (0, 0), n / 6) / max(lum.mean(), 1e-3)  # shadows, light falloff
-            return patch / np.maximum(flat, 0.2)[..., None]
+        for size in (size, 0.6 * size, 0.3 * size):   # a cluttered floor: a smaller clean square
+            n = int(size * ppm)
+            off = (np.arange(n, dtype=np.float32) + 0.5) / ppm - size / 2
+            for _ in range(6):
+                i = rng.randrange(len(ys))
+                px, pz = np.meshgrid(geo.gx[ys[i], xs[i]] + off, geo.gz[ys[i], xs[i]] - off)  # rows: far -> near
+                u, v = self.project(px, pz, np.zeros_like(px), geo)
+                ui, vi = np.nan_to_num(np.round(u), nan=-1).astype(int), np.nan_to_num(np.round(v), nan=-1).astype(int)
+                ok = (ui >= 0) & (ui < W) & (vi >= 0) & (vi < H)
+                ok[ok] = free[vi[ok], ui[ok]]
+                if ok.mean() < 0.95:
+                    continue
+                patch = cv2.remap(img, np.nan_to_num(u, nan=-1).astype(np.float32),
+                                  np.nan_to_num(v, nan=-1).astype(np.float32), cv2.INTER_LINEAR)
+                patch[~ok] = np.median(patch[ok], axis=0)
+                lum = patch.mean(axis=2)
+                flat = cv2.GaussianBlur(lum, (0, 0), n / 6) / max(lum.mean(), 1e-3)  # shadows, light falloff
+                return patch / np.maximum(flat, 0.2)[..., None]
         return None
 
     @staticmethod
@@ -432,7 +436,7 @@ class StructAug:
         lab[band] = 0                                    # already obstacle (wall pixels): explicit
         return {"h": hp, "style": style, "px": int(band.sum())}
 
-    def plinth_render(self, img, lab, geo, pm, src, rng):
+    def plinth_render(self, img, lab, geo, pm, src, rng, rug=None):
         """Recolour a rendered plinth (thor_render --plinths; pm: its pixels). The render shows a neutral grey board
         (PLINTH_ALBEDO) under the scene's light, contact shadows and occlusion; src / PLINTH_ALBEDO is that light
         per pixel and channel, so the new colour = style albedo x light keeps the render's shading. src: the image
@@ -456,6 +460,8 @@ class StructAug:
         if style == "wall" and above.sum() < 30:
             style = "white"                              # no wall in view above the board: a white one
         free = geo.valid & (lab != 0) & (lab != UNDER)
+        if rug is not None:
+            free &= ~rug
         patch = self.floor_patch(img, free, geo, rng) if style == "tiles" else None
         if style == "tiles" and patch is None:
             style = "white"                              # no clean floor patch to copy: a white board instead
@@ -466,6 +472,10 @@ class StructAug:
             n = patch.shape[0]
             alb = cv2.remap(patch, _mirror(s * 256.0, n), _mirror((hp - geo.hgt) * 256.0 + rng.uniform(0, n), n),
                             cv2.INTER_LINEAR)
+            # the patch is the floor as lit (colour and level): on it, only the board's own shading, relative, and a
+            # vertical face's lower light. The full light again would tint it away from the floor's colour
+            lum = light.mean(axis=2, keepdims=True)
+            light = lum / max(float(np.median(lum[pm])), 1e-3) * rng.uniform(0.6, 1.0)
         elif style == "wood":  # grain along the board (texture rows = height, columns = along)
             tex, size = strip_texture(rng, ("wood",))
             ppm = 1024 / size

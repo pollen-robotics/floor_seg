@@ -129,7 +129,7 @@ def resize_area_up(tex, n=1024):
 def mirror(t, n):
     """aug_structures._mirror."""
     t = torch.remainder(t, 2 * n)
-    return torch.where(t >= n, 2 * n - 1 - t, t)
+    return torch.where(t >= n, 2 * n - 1 - t, t).clamp(0, n - 1)
 
 
 # -------------------------------------------------------------------- procedural textures
@@ -231,7 +231,7 @@ class FloorTexGpu(FloorTex):
                 "concrete": (1.0, 3.0), "wood": (1.0, 3.0), "rug": (0.3, 1.2)}[group]
         return tex, rng.uniform(*size)
 
-    def apply(self, bgr, floor, depth_mm, pitch, roll, rng, cam_h=None):
+    def apply(self, bgr, floor, depth_mm, pitch, roll, rng, cam_h=None, rug=None):
         """FloorTex.apply. Choices that depend on the image (a floor pixel, a surface) are made on the CPU arrays."""
         m_np = (floor > 0) & (depth_mm > 0)
         if m_np.mean() < 0.05:
@@ -294,6 +294,8 @@ class FloorTexGpu(FloorTex):
                 border = inside & ((hw - u.abs() < 0.04) | (hl - v.abs() < 0.04))
                 put(col, border, col * rng.uniform(0.5, 1.3))
                 put(out, inside, col * shade)
+                if rug is not None:
+                    rug |= inside.cpu().numpy()
         if rng.random() < P_SUN:
             _, _, cx, cz = pick()
             th, shear = rng.uniform(0, math.pi), rng.uniform(-0.8, 0.8)
@@ -379,7 +381,8 @@ class StructAugGpu(StructAug):
     def candidates(self, geo, free):
         return (free & (geo.gz > self.cfg.thr_dist[0]) & (geo.gz < self.cfg.thr_dist[1])).nonzero()
 
-    def apply(self, bgr, label, depth_mm, pitch, roll, cam_h, rng, plinth=None, plinth_src=None, doorways=None):
+    def apply(self, bgr, label, depth_mm, pitch, roll, cam_h, rng, plinth=None, plinth_src=None, doorways=None,
+              rug=None):
         """StructAug.apply."""
         c, info = self.cfg, {}
         free = (depth_mm > 0) & (label != 0) & (label != UNDER)
@@ -395,7 +398,8 @@ class StructAugGpu(StructAug):
         img, lab = up(bgr).float() / 255, up(label).clone()
         if do_plinth:
             src = bgr if plinth_src is None else plinth_src
-            info["plinth"] = self.plinth_render(img, label, geo, plinth > 0, free, up(src).float() / 255, rng)
+            bare = free if rug is None else free & ~rug
+            info["plinth"] = self.plinth_render(img, label, geo, plinth > 0, bare, up(src).float() / 255, rng)
         free = up(free)
         if do[1]:
             info["threshold"] = self.threshold(img, lab, geo, free, rng, doorways)
@@ -413,22 +417,23 @@ class StructAugGpu(StructAug):
         cand = (free & (geo.gz > 0.3) & (geo.gz < 1.5)).nonzero()
         if len(cand) < 100:
             return None
-        n = int(size * ppm)
-        off = (torch.arange(n, device=DEV, dtype=torch.float32) + 0.5) / ppm - size / 2
-        for _ in range(6):
-            y, x = cand[rng.randrange(len(cand))].tolist()
-            px, pz = (geo.gx[y, x] + off).expand(n, n), (geo.gz[y, x] - off)[:, None].expand(n, n)
-            u, v = self.project(px, pz, geo)
-            ui, vi = u.round().nan_to_num(-1).long(), v.round().nan_to_num(-1).long()
-            ok = (ui >= 0) & (ui < W) & (vi >= 0) & (vi < H)
-            ok &= free[vi.clamp(0, H - 1), ui.clamp(0, W - 1)]
-            if ok.float().mean() < 0.95:
-                continue
-            patch = remap(img.permute(2, 0, 1), u.nan_to_num(-1), v.nan_to_num(-1))
-            put(patch, ~ok, median(patch[ok]))
-            lum = patch.mean(2)
-            flat = blur(lum, n / 6) / lum.mean().clamp(min=1e-3)
-            return (patch / flat.clamp(min=0.2)[..., None]).permute(2, 0, 1)
+        for size in (size, 0.6 * size, 0.3 * size):
+            n = int(size * ppm)
+            off = (torch.arange(n, device=DEV, dtype=torch.float32) + 0.5) / ppm - size / 2
+            for _ in range(6):
+                y, x = cand[rng.randrange(len(cand))].tolist()
+                px, pz = (geo.gx[y, x] + off).expand(n, n), (geo.gz[y, x] - off)[:, None].expand(n, n)
+                u, v = self.project(px, pz, geo)
+                ui, vi = u.round().nan_to_num(-1).long(), v.round().nan_to_num(-1).long()
+                ok = (ui >= 0) & (ui < W) & (vi >= 0) & (vi < H)
+                ok &= free[vi.clamp(0, H - 1), ui.clamp(0, W - 1)]
+                if ok.float().mean() < 0.95:
+                    continue
+                patch = remap(img.permute(2, 0, 1), u.nan_to_num(-1), v.nan_to_num(-1))
+                put(patch, ~ok, median(patch[ok]))
+                lum = patch.mean(2)
+                flat = blur(lum, n / 6) / lum.mean().clamp(min=1e-3)
+                return (patch / flat.clamp(min=0.2)[..., None]).permute(2, 0, 1)
         return None
 
     def plinth_render(self, img, label, geo, pm_np, free_np, src, rng):
@@ -464,6 +469,8 @@ class StructAugGpu(StructAug):
         if style == "tiles":
             n = patch.shape[1]
             alb = remap(patch, mirror(s * 256.0, n), mirror((hp - geo.hgt) * 256.0 + rng.uniform(0, n), n))
+            lum = light.mean(2, keepdim=True)          # relative shading only: the patch is the floor as lit
+            light = lum / median(lum[pm]).clamp(min=1e-3) * rng.uniform(0.6, 1.0)
         elif style == "wood":
             tex, size = strip_texture(rng, self.noise, ("wood",))
             ppm = 1024 / size

@@ -111,11 +111,11 @@ def rendered_plinth_scene(sa, scene, hp=0.12):
     return out, label, depth, pm, shadow
 
 
-def run_r(sa, scene3, pm, seed=0, src=None, doorways=None, **p):
+def run_r(sa, scene3, pm, seed=0, src=None, doorways=None, rug=None, **p):
     bgr, label, depth = scene3
     sa.cfg = replace(OFF, **p)
     return sa.apply(bgr, label, depth, PITCH, ROLL, CAM_H, random.Random(seed), plinth=pm.astype(np.uint8) * 255,
-                    plinth_src=src, doorways=doorways)
+                    plinth_src=src, doorways=doorways, rug=rug)
 
 
 @pytest.mark.parametrize("style", StructAug.PLINTH_STYLES)
@@ -149,6 +149,91 @@ def test_rendered_plinth_light_read_before_retexturing(sa, scene):
     white = tuple(float(s == "white") for s in StructAug.PLINTH_STYLES)
     img, _, _ = run_r(sa, (over, label, depth), pm, src=bgr, p_plinth_render=1.0, plinth_style=white)
     assert img[pm & ~shadow].mean() > 190
+
+
+def test_tiled_plinth_has_no_dark_seams(sa, scene):
+    # the floor patch repeats along the board, mirrored: no line darker than the floor's darkest tile
+    bgr, label, depth, pm, shadow = rendered_plinth_scene(sa, scene)
+    tiles = tuple(float(s == "tiles") for s in StructAug.PLINTH_STYLES)
+    hgt = geom(sa, scene).hgt
+    face = pm & ~shadow & (hgt > 0.02) & (hgt < 0.09)                 # no top edge / contact line
+    for seed in range(5):
+        img, _, info = run_r(sa, (bgr, label, depth), pm, seed=seed, p_plinth_render=1.0, plinth_style=tiles)
+        assert info["plinth"]["style"] == "tiles"
+        assert img[face].min() > 0.5 * np.median(img[face])
+
+
+def test_tiled_plinth_keeps_the_floor_colour(sa, scene):
+    # under a blue light the board (neutral in the render) is blue, and so is the floor: the tiles copied from the floor
+    # are not tinted a second time
+    bgr, label, depth, pm, shadow = rendered_plinth_scene(sa, scene)
+    blue = (bgr * np.array([1.0, 0.6, 0.5])).astype(np.uint8)
+    tiles = tuple(float(s == "tiles") for s in StructAug.PLINTH_STYLES)
+    img, _, _ = run_r(sa, (blue, label, depth), pm, p_plinth_render=1.0, plinth_style=tiles)
+    board, floor = img[pm & ~shadow].mean(axis=0), blue[label == 1].mean(axis=0)
+    assert np.allclose(board / board[0], floor / floor[0], atol=0.03)
+    assert 0.5 < board.mean() / floor.mean() < 1.2
+    assert img[pm & shadow].mean() < 0.8 * board.mean()               # the render's shadow stays on the board
+
+
+def test_tiled_plinth_on_a_cluttered_floor(sa, scene):
+    # only 40 cm wide lanes of clean floor: no 50 cm square, a smaller one is taken instead of a white board
+    bgr, label, depth, pm, _ = rendered_plinth_scene(sa, scene)
+    g = geom(sa, scene)
+    label = np.where((label == 1) & (np.mod(g.gx, 0.5) > 0.4), 0, label).astype(np.uint8)
+    tiles = tuple(float(s == "tiles") for s in StructAug.PLINTH_STYLES)
+    styles = [run_r(sa, (bgr, label, depth), pm, seed=s, p_plinth_render=1.0, plinth_style=tiles)[2]["plinth"]["style"]
+              for s in range(10)]
+    assert styles.count("tiles") >= 8
+
+
+def test_tiled_plinth_does_not_copy_a_rug(sa, scene):
+    # a red rug on most of the near floor: the board takes the floor's grey, or is white when only the rug is in view
+    bgr, label, depth, pm, _ = rendered_plinth_scene(sa, scene)
+    tiles = tuple(float(s == "tiles") for s in StructAug.PLINTH_STYLES)
+    g = geom(sa, scene)
+    for rug, style in (((label == 1) & (g.gx > -0.2), "tiles"), (label == 1, "white")):
+        over = bgr.copy()
+        over[rug] = (0, 0, 200)
+        for seed in range(5):
+            img, _, info = run_r(sa, (over, label, depth), pm, seed=seed, rug=rug, p_plinth_render=1.0, plinth_style=tiles)
+            assert info["plinth"]["style"] == style
+            board = img[pm].mean(axis=0)
+            assert board.max() - board.min() < 12                     # grey or white, no red
+
+
+def test_excluded_training_views(renders):
+    from floor_seg.train import datasets
+
+    tr, va = datasets([str(renders)])
+    name = tr.datasets[0].names[0]
+    tr2, va2 = datasets([str(renders)], exclude=[f"{renders.name}/{name}", "other_set/" + tr.datasets[0].names[1]])
+    assert len(tr2) == len(tr) - 1 and name not in tr2.datasets[0].names and len(va2) == len(va)
+
+
+def test_floating_plinth_rule():
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
+    from floating_plinths import floating_columns
+
+    pl = np.zeros((H, W), bool)
+    pl[200:220, 100:300] = True
+    depth = np.full((H, W), 2000, np.uint16)
+    assert floating_columns(pl, depth) == (0, 200)                    # a wall just above the board
+    depth[:200, 100:150] = 3500                                       # nothing behind its first 50 columns
+    depth[:200, 150:200] = 900                                        # something nearer in front of the wall: fine
+    assert floating_columns(pl, depth) == (50, 200)
+
+
+def test_plinth_tiles_option():
+    from floor_seg.train import build_parser, struct_aug
+
+    base = ["--data", "d", "--out", "x", "--aug-structures"]
+    d = StructAugCfg().plinth_style
+    assert struct_aug(build_parser().parse_args(base)).cfg.plinth_style == d
+    s = struct_aug(build_parser().parse_args(base + ["--aug-plinth-tiles", "0.5"])).cfg.plinth_style
+    assert s[3] == 0.5 and sum(s) == pytest.approx(1) and s[0] / s[1] == pytest.approx(d[0] / d[1])
 
 
 def test_rendered_plinth_replaces_the_painted_one(sa, scene):
