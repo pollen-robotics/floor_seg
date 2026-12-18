@@ -165,21 +165,26 @@ class Renders(Dataset):
         return torch.from_numpy(x.copy()), torch.from_numpy(mask.astype(np.int64))
 
 
-def datasets(roots, under=False, kinds=None, ftex=None, saug=None, repeat=None, colour=augment_colour):
+def datasets(roots, under=False, kinds=None, ftex=None, saug=None, repeat=None, colour=augment_colour, plain=None):
     """Train and val datasets over one or several render folders (e.g. thor_v1 + thor_v3), each split by house
     (house % 10 == 0 -> val). One Renders per folder: view names repeat across folders (same house, same index),
     so names and poses stay per folder. kinds: keep only these view kinds (thor_v1 has none: all floor views).
     ftex, saug: training augmentations (validation is never augmented). repeat: per folder, how many times its
-    training views come in an epoch (a small set mixed with a big one, e.g. infinigen_v1 with thor_v4); default 1."""
+    training views come in an epoch (a small set mixed with a big one, e.g. infinigen_v1 with thor_v4); default 1.
+    plain: folders (of roots) rendered with another lens, trained without ftex and saug."""
     tr, va = [], []
+    plain = {os.path.normpath(p) for p in (plain or [])}
     for k, root in enumerate(roots):
+        # renders made with another lens than --calib (e.g. the MicroDuck's): ftex / saug project with --calib's
+        # lens, so these folders get only the lens-free augmentations (crop, flip, roll, colour, JPEG)
+        f_tex, s_aug = (None, None) if os.path.normpath(root) in plain else (ftex, saug)
         stats = [json.loads(line) for line in open(os.path.join(root, "stats.jsonl"))]
         if kinds:
             stats = [s for s in stats if s.get("kind", "floor") in kinds]
         poses = {s["name"]: (s["pitch"], s["roll"], s["h"]) for s in stats}
         doorways = {s["name"]: s.get("doorways") for s in stats}   # None: the set does not list them (thor_v1 / v3)
-        tr += [Renders(root, [s["name"] for s in stats if s["house"] % 10 != 0], True, poses, ftex, under=under,
-                       saug=saug, doorways=doorways, colour=colour)] * (repeat[k] if repeat else 1)
+        tr += [Renders(root, [s["name"] for s in stats if s["house"] % 10 != 0], True, poses, f_tex, under=under,
+                       saug=s_aug, doorways=doorways, colour=colour)] * (repeat[k] if repeat else 1)
         va.append(Renders(root, [s["name"] for s in stats if s["house"] % 10 == 0], False, under=under))
     return ConcatDataset(tr), ConcatDataset(va)
 
@@ -237,6 +242,9 @@ def build_parser():
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--tex", help="texture root (data/textures/ambientcg): enables floor retexturing")
     ap.add_argument("--calib", default=DEFAULT_CALIB, help="lens calibration the renders were made with (for --tex)")
+    ap.add_argument("--other-lens", nargs="+", metavar="FOLDER",
+                    help="--data folders rendered with another lens than --calib (MicroDuck): no floor retexturing "
+                         "and no --aug-structures on them (both project with --calib's lens)")
     ap.add_argument("--kinds", nargs="+", help="keep only these view kinds of stats.jsonl (thor_v2: floor, table)")
     ap.add_argument("--under", action="store_true", help="3-channel model with the 'under' output (needs _under.png)")
     ap.add_argument("--w-under", type=float, default=1.0, help="weight of the under loss (with --under)")
@@ -275,8 +283,10 @@ def main():
     if args.gpu_aug:
         from floor_seg.gpu_aug import FloorTexGpu as Tex, colour_aug as colour
     ftex = Tex(args.tex, args.calib) if args.tex else None
+    if args.other_lens and not set(map(os.path.normpath, args.other_lens)) <= set(map(os.path.normpath, args.data)):
+        raise SystemExit("--other-lens folders must also be given in --data")
     train_ds, val_ds = datasets(args.data, args.under, args.kinds, ftex, struct_aug(args), args.repeat,
-                                colour)
+                                colour, args.other_lens)
     print(f"train {len(train_ds)} views, val {len(val_ds)} views (by house)", flush=True)
     tl = DataLoader(train_ds, batch_size=args.batch,
                     shuffle=True, num_workers=args.workers, drop_last=True, persistent_workers=True,

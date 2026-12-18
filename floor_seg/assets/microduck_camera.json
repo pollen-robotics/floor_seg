@@ -1,0 +1,31 @@
+{
+  "description": "MicroDuck GC2093 family lens at 1280x720 (robotd_params CameraIntrinsics::beta, radtan), refit as an OpenCV fisheye model over its valid range (r_d <= 0.85) so it extends smoothly to the image edges and corners, where the radtan polynomial folds back. For synthetic renders (floor_seg).",
+  "model": "fisheye",
+  "image_resolution": [
+    1280,
+    720
+  ],
+  "K": [
+    [
+      695.6216231288809,
+      0,
+      627.4740538073111
+    ],
+    [
+      0,
+      696.0209167299262,
+      363.60566030048255
+    ],
+    [
+      0,
+      0,
+      1
+    ]
+  ],
+  "D": [
+    -0.03363484826055873,
+    -0.11120267716418188,
+    -0.005326977771362141,
+    0.08541690448868766
+  ]
+}

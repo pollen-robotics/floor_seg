@@ -71,6 +71,25 @@ def test_lens_maps_match_thor_render_and_rays_match_floor_tex():
     assert d.shape == (hr, wr, 3) and np.allclose(d[0, 0, :2], [(0.5 - wr / 2) / f, -(0.5 - hr / 2) / f])
 
 
+def test_fisheye_lens_maps_microduck():
+    """The MicroDuck lens (fisheye model): every output pixel maps to a render ray that projects back onto it
+    through the same model, the maps are monotonic (no fold at the edges, unlike the radtan solve it was refit
+    from) and the view is about 113 deg wide."""
+    cv2 = pytest.importorskip("cv2")
+    import os
+    calib = os.path.join(os.path.dirname(DEFAULT_CALIB), "microduck_camera.json")
+    mx, my, wr, hr, f = L.lens_maps(calib, pixel_center=0.0)
+    cal = json.load(open(calib))
+    K = np.array(cal["K"]) * np.array([[L.W / 1280], [L.H / 720], [1]])
+    xn = np.stack([(mx - wr / 2) / f, (my - hr / 2) / f], -1).reshape(-1, 1, 2).astype(np.float64)
+    back = cv2.fisheye.distortPoints(xn, K, np.array(cal["D"]).reshape(4, 1)).reshape(L.H, L.W, 2)
+    uu, vv = np.meshgrid(np.arange(L.W), np.arange(L.H))
+    assert np.abs(back[..., 0] - uu).max() < 0.05 and np.abs(back[..., 1] - vv).max() < 0.05
+    assert (np.diff(mx, axis=1) > 0).all() and (np.diff(my, axis=0) > 0).all()
+    hfov = math.degrees(math.atan(-(mx[180, 0] - wr / 2) / f) + math.atan((mx[180, -1] - wr / 2) / f))
+    assert 108 < hfov < 118
+
+
 def test_finish_output_format():
     maps = L.lens_maps(DEFAULT_CALIB)
     wr, hr = maps[2], maps[3]

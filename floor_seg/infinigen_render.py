@@ -320,7 +320,12 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--views", type=int, default=5)
     ap.add_argument("--samples", type=int, default=64)
-    ap.add_argument("--calib", default=DEFAULT_CALIB)
+    ap.add_argument("--calib", default=DEFAULT_CALIB,
+                    help="lens of the output views (assets/microduck_camera.json: the MicroDuck's wide lens)")
+    # camera pose ranges; the defaults are infinigen_labels.sample_pose's (Reachy Mini on the base)
+    ap.add_argument("--h-range", type=float, nargs=2, default=(0.25, 0.40), help="camera height above the floor, m")
+    ap.add_argument("--pitch-range", type=float, nargs=2, default=(5.0, 25.0), help="deg below the horizon")
+    ap.add_argument("--roll-max", type=float, default=3.0, help="deg, roll drawn in +-roll_max")
     ap.add_argument("--cables", type=float, default=0.0, help="chance per room of 1-3 cables on the floor")
     ap.add_argument("--thresholds", type=float, default=0.0, help="chance per door of a flush threshold strip")
     ap.add_argument("--tex", help="ambientCG texture root (data/textures/ambientcg): re-material floors instead of "
@@ -675,7 +680,8 @@ def main():
     while k < args.views and tries < 40 * args.views:
         tries += 1
         cross = door is not None and rng.random() < args.cross_door
-        x, y, yaw, h, pitch, roll = L.sample_pose(rng, (fx0 + 0.3, fx1 - 0.3, fy0 + 0.3, fy1 - 0.3))
+        x, y, yaw, h, pitch, roll = L.sample_pose(rng, (fx0 + 0.3, fx1 - 0.3, fy0 + 0.3, fy1 - 0.3),
+                                                  args.h_range, args.pitch_range, args.roll_max)
         if cross:   # robot 0.5-2.5 m before the doorway, roughly facing it (height, pitch, roll as sampled)
             mode = "door"
             c, nrm, a, width, fa, fb = door

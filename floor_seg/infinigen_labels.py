@@ -176,7 +176,16 @@ def blender_rotation(axes):
     return np.stack([axes[:, 0], axes[:, 1], -axes[:, 2]], axis=1)
 
 
-def _undistort(pts, K, D):
+def _undistort(pts, K, D, model=None):
+    """Pixels -> normalized undistorted coords. model "fisheye": OpenCV's fisheye (equidistant + k1..k4) model,
+    for wide lenses a radtan / rational polynomial cannot reach the image edges with (MicroDuck); otherwise the
+    standard OpenCV model of the D coefficients (Reachy Mini: rational, 12 coefficients)."""
+    if model == "fisheye":
+        crit = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 50, 1e-9)
+        try:
+            return cv2.fisheye.undistortPoints(pts.astype(np.float64), K, D.reshape(4, 1), criteria=crit)
+        except TypeError:   # an OpenCV without the criteria argument: its default (10 iterations) is enough here
+            return cv2.fisheye.undistortPoints(pts.astype(np.float64), K, D.reshape(4, 1))
     crit = (cv2.TERM_CRITERIA_COUNT | cv2.TERM_CRITERIA_EPS, 50, 1e-6)
     if hasattr(cv2, "undistortPointsIter"):  # OpenCV 4.8 (Infinigen's env) has no criteria kwarg on undistortPoints
         return cv2.undistortPointsIter(pts, K, D, None, None, crit)
@@ -186,14 +195,14 @@ def _undistort(pts, K, D):
 def lens_maps(calib_path, pixel_center=-0.5):
     """Output pixel (640x360, calibrated lens) -> pinhole render pixel maps; render size and focal length.
 
-    Same as thor_render.lens_maps, plus pixel_center: Blender puts pixel u's centre at x = (u + 0.5 - w/2) / f,
+    Same as thor_render.lens_maps (which has no fisheye model), plus pixel_center: Blender puts pixel u's centre at x = (u + 0.5 - w/2) / f,
     so a ray x lands at render coordinate x f + w/2 - 0.5 (cv2.remap samples pixel centres at integers)."""
     cal = json.load(open(calib_path))
     sx, sy = W / cal["image_resolution"][0], H / cal["image_resolution"][1]
     K = np.array(cal["K"]) * np.array([[sx], [sy], [1]])
     uu, vv = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
     pts = np.stack([uu.ravel(), vv.ravel()], -1)[:, None, :]
-    xn = _undistort(pts, K, np.array(cal["D"]))[:, 0]
+    xn = _undistort(pts, K, np.array(cal["D"]), cal.get("model"))[:, 0]
     f = float(K[1, 1])
     wr = 2 * int(math.ceil(np.abs(xn[:, 0]).max() * f)) + 4
     hr = 2 * int(math.ceil(np.abs(xn[:, 1]).max() * f)) + 4
@@ -276,7 +285,7 @@ def fit_fisheye_poly(calib_path, sensor_mm=36.0, deg=4):
     K = np.array(cal["K"]) * np.array([[sx], [sy], [1]])
     uu, vv = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
     pts = np.stack([uu.ravel(), vv.ravel()], -1)[:, None, :]
-    xn = _undistort(pts, K, np.array(cal["D"]))[:, 0]
+    xn = _undistort(pts, K, np.array(cal["D"]), cal.get("model"))[:, 0]
     theta = np.arctan(np.hypot(xn[:, 0], xn[:, 1]))
     du, dv = uu.ravel() + 0.5 - W / 2, vv.ravel() + 0.5 - H / 2
     mm = sensor_mm / W

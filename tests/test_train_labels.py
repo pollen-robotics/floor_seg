@@ -49,6 +49,22 @@ def test_mixed_folders_keep_their_own_labels(tmp_path):
     assert len(tr) == 2 + 3 * 2 and len(va) == 4
 
 
+def test_other_lens_folders_get_no_lens_augmentations(tmp_path):
+    # --other-lens: a folder rendered with another lens (MicroDuck) trains without ftex / saug, which project with
+    # --calib's lens; the other folders keep them
+    from conftest import make_renders
+    from floor_seg.train import datasets
+
+    reachy, duck = tmp_path / "reachy", tmp_path / "duck"
+    for d in (reachy, duck):
+        d.mkdir()
+        make_renders(d)
+    ftex, saug = object(), object()   # stand-ins: only who receives them is checked
+    tr, _ = datasets([str(reachy), str(duck)], ftex=ftex, saug=saug, plain=[str(duck) + "/"])
+    r, d = tr.datasets
+    assert (r.ftex, r.saug) == (ftex, saug) and (d.ftex, d.saug) == (None, None)
+
+
 def test_two_channel_loss_unchanged():
     # a floor-only model with 0/1 labels: plain cross-entropy, as before the under output
     lab = torch.tensor([[[0, 1, 1, IGNORE]]])

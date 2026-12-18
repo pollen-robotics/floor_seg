@@ -97,6 +97,13 @@ def run(args):
             if args.skirting:
                 cmd.append("--skirting")
             cmd += ["--furniture-bases", str(args.furniture_bases), "--obstacles", str(args.obstacles)]
+            if args.calib:   # another robot's camera: its lens and pose ranges (else infinigen_render's defaults)
+                cmd += ["--calib", os.path.abspath(os.path.expanduser(args.calib))]
+            for opt, val in (("--h-range", args.h_range), ("--pitch-range", args.pitch_range)):
+                if val:
+                    cmd += [opt] + [str(v) for v in val]
+            if args.roll_max is not None:
+                cmd += ["--roll-max", str(args.roll_max)]
             t1 = time.time()
             r = subprocess.run(cmd, cwd=REPO, env=env, capture_output=True, text=True, timeout=args.timeout)
             t_render = time.time() - t1
@@ -155,6 +162,11 @@ def main():
     r.add_argument("--furniture-bases", type=float, default=0.0,
                    help="chance per floor-standing furniture piece of a base board (toe-kick, bed / sofa skirt)")
     r.add_argument("--obstacles", type=float, default=0.0, help="chance per room of 2-8 random floor obstacles")
+    r.add_argument("--calib", help="lens calibration of the views (default: the Reachy Mini's; "
+                                   "floor_seg/assets/microduck_camera.json for the MicroDuck)")
+    r.add_argument("--h-range", type=float, nargs=2, help="camera height above the floor, m (default 0.25 0.40)")
+    r.add_argument("--pitch-range", type=float, nargs=2, help="camera pitch below the horizon, deg (default 5 25)")
+    r.add_argument("--roll-max", type=float, help="camera roll drawn in +-ROLL_MAX deg (default 3)")
     r.add_argument("--overlay", action="store_true", help="also write <name>_overlay.jpg (QA)")
     r.add_argument("--keep-blend", action="store_true")
     m = sub.add_parser("merge")
