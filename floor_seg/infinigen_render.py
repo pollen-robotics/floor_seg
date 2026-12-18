@@ -751,7 +751,10 @@ def main():
             if ob is not None and ob.pass_index in (L.IDX_FLOOR, L.IDX_RUG, L.IDX_FLAT) and hit[1].z - floor_z < L.RUG_TOP:
                 n_floor += 1
                 n_far += cross and (hit[1].to_2d() - c) @ nn > 0.05   # floor beyond the doorway's centre line
-            if (hit[1] - cpos).length * (Vector(axes[:, 2]) @ w.normalized()) < 0.8:
+            # near = a wall or furniture closer than 0.8 m depth. Floor hits do not count: with the MicroDuck
+            # camera (0.22 m high, wide lens) the near floor alone is 60 % of the rays at 23 deg pitch, which
+            # capped the sampled pitch there while the real duck looks down up to 37 deg
+            elif (hit[1] - cpos).length * (Vector(axes[:, 2]) @ w.normalized()) < 0.8:
                 n_near += 1
         if n_floor < 0.12 * n or n_near > 0.6 * n:
             continue
