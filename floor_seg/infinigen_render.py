@@ -19,6 +19,8 @@ Per scene:
   furniture (--furniture-bases: toe-kicks, bed / sofa skirts), random obstacles on free floor (--obstacles).
 - optional (--cross-door, houses): views across one doorway into the next room, its two floors made different
   (tiles on one side), threshold strips on the real doorways; --far-bright: the far room lit brighter.
+- optional (--close): close-ups facing the nearest wall / furniture / door 0.22-0.6 m away, which the ray-grid
+  check below otherwise rejects.
 - K cameras: collision-free (rays around the robot's footprint), 0.25-0.40 m above the floor, pitch 5-25 deg
   down, roll +-3 deg; yaw toward furniture / objects 40 %, toward a wall 30 %, random 30 %; a ray grid checks
   that enough floor is visible before rendering.
@@ -49,6 +51,7 @@ from floor_seg import DEFAULT_CALIB
 from floor_seg import infinigen_labels as L
 
 ROBOT_R = 0.22          # m, free radius around the camera position (base ~0.15 m + margin)
+CLOSE_RANGE = (ROBOT_R, 0.6)   # m, --close views: the surface faced (the footprint check keeps ROBOT_R free)
 NAME_SKIP = ("door_affordance_collider", "clearance")  # helper volumes, never rendered as obstacles
 
 
@@ -353,6 +356,10 @@ def main():
     ap.add_argument("--obstacles", type=float, default=0.0,
                     help="chance per room of 2-8 random obstacles on free floor (boxes, cylinders, flat slabs, "
                          "squashed spheres; infinigen_labels.obstacle_spec); not floor")
+    ap.add_argument("--close", type=float, default=0.0,
+                    help="chance per view of a close-up: facing the nearest wall / furniture / door 0.22-0.6 m "
+                         "away (the views the 'not staring at a wall' check rejects; a small robot like the "
+                         "MicroDuck is often that close); at least 5 %% floor still visible")
     args = ap.parse_args(sys.argv[1:])
     if args.cross_door and not args.tex:
         ap.error("--cross-door needs --tex (the two floors are re-materialled)")
@@ -695,6 +702,8 @@ def main():
             yaw = L.yaw_toward(x, y, tgt.x, tgt.y) + rng.uniform(-10, 10)
             if floor_at(scene, dg, x, y, floor_z, {near}) is None:   # the near room is shorter than dist
                 continue
+        elif args.close and rng.random() < args.close:
+            mode = "close"   # yaw set below, once the position is known to be free
         else:
             mode = L.weighted(rng, [("object", 0.4), ("wall", 0.3), ("random", 0.3)])
         if mode == "object" and targets:
@@ -738,6 +747,17 @@ def main():
                     best = ((hit[1] - cpos).length, a)
             if best and best[0] > 0.5:
                 yaw = best[1] + rng.uniform(-30, 30)
+        if mode == "close":  # face the nearest non-floor surface (wall, furniture, door) within CLOSE_RANGE
+            best = None
+            for a in range(0, 360, 10):
+                d = Vector((math.cos(math.radians(a)), math.sin(math.radians(a)), 0))
+                for zz in (floor_z + 0.05, cpos.z):   # low (plinths, cabinet bottoms) and at the camera
+                    hit = scene.ray_cast(dg, Vector((x, y, zz)), d, distance=CLOSE_RANGE[1])
+                    if hit[0] and (best is None or (hit[1] - Vector((x, y, zz))).length < best[0]):
+                        best = ((hit[1] - Vector((x, y, zz))).length, a)
+            if best is None:
+                continue
+            yaw = best[1] + rng.uniform(-25, 25)
         axes = L.camera_axes(yaw, pitch, roll)
         # ray-grid preview: enough floor, not staring at a wall
         n_floor = n_near = n = n_far = 0
@@ -756,7 +776,10 @@ def main():
             # capped the sampled pitch there while the real duck looks down up to 37 deg
             elif (hit[1] - cpos).length * (Vector(axes[:, 2]) @ w.normalized()) < 0.8:
                 n_near += 1
-        if n_floor < 0.12 * n or n_near > 0.6 * n:
+        if mode == "close":   # really close (a third of the view near), some floor left at the bottom
+            if n_floor < 0.05 * n or n_near < 0.3 * n:
+                continue
+        elif n_floor < 0.12 * n or n_near > 0.6 * n:
             continue
         if cross and n_far < 0.03 * n:   # the next room's floor hardly visible (door leaf, furniture, angle)
             continue

@@ -94,6 +94,8 @@ def run(args):
             cmd += ["--under-step", str(args.under_step)]
             if args.cross_door:
                 cmd += ["--cross-door", str(args.cross_door), "--far-bright", str(args.far_bright)]
+            if args.close:
+                cmd += ["--close", str(args.close)]
             if args.skirting:
                 cmd.append("--skirting")
             cmd += ["--furniture-bases", str(args.furniture_bases), "--obstacles", str(args.obstacles)]
@@ -157,6 +159,8 @@ def main():
                         "different (houses only: use with --room-weights house=1; needs --tex)")
     r.add_argument("--far-bright", type=float, default=0.0,
                    help="with --cross-door: chance per such view that the far room is lit brighter")
+    r.add_argument("--close", type=float, default=0.0,
+                   help="chance per view of a close-up on the nearest wall / furniture / door (infinigen_render)")
     r.add_argument("--skirting", action="store_true",
                    help="skirting boards scaled in height and given a look (white, wall colour, wood, dark)")
     r.add_argument("--furniture-bases", type=float, default=0.0,
